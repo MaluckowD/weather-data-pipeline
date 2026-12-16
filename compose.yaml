@@ -1,0 +1,123 @@
+name: lr8-weather
+x-airflow: &airflow
+  build: .
+  image: lr8-weather-airflow:2.11.0
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__PARALLELISM: '8'
+    AIRFLOW__WEBSERVER__SECRET_KEY: local-lab8-only
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Europe/Moscow
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Europe/Moscow
+    AIRFLOW_CONN_CLICK_TEST: '{"conn_type":"clickhouse","host":"clickhouse","port":8123,"login":"lab","password":"lab","schema":"default"}'
+    AIRFLOW_CONN_KAFKA_DEFAULT: '{"conn_type":"kafka","extra":{"bootstrap.servers":"kafka:9092","group.id":"airflow_kafka_watcher_group","security.protocol":"PLAINTEXT","auto.offset.reset":"earliest","enable.auto.commit":false}}'
+    PYTHONPATH: /opt/airflow/dags
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./scripts:/opt/airflow/scripts:ro
+    - ./data:/opt/airflow/data
+    - airflow-logs:/opt/airflow/logs
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+    clickhouse:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://${VM_HOST_IP:-localhost}:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    ports: ['127.0.0.1:29092:29092']
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ['CMD-SHELL','/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1']
+      interval: 10s
+      timeout: 10s
+      retries: 18
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ['/opt/kafka/bin/kafka-topics.sh','--bootstrap-server','kafka:9092','--create','--if-not-exists','--topic','weather_stream','--partitions','3','--replication-factor','1']
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_USER: lab
+      CLICKHOUSE_PASSWORD: lab
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: '1'
+    ports: ['8123:8123','9000:9000']
+    volumes:
+      - ch-data:/var/lib/clickhouse
+      - ./sql/01_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD-SHELL','clickhouse-client --user lab --password lab --query "SELECT count() FROM staging.weather_batch_keys" >/dev/null 2>&1 && clickhouse-client --user lab --password lab --query "EXISTS TABLE staging.mv_weather_kafka" | grep -q 1']
+      interval: 10s
+      timeout: 5s
+      retries: 20
+  airflow-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes: [pg-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL','pg_isready -U airflow']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  airflow-init:
+    <<: *airflow
+    command:
+      - bash
+      - -ec
+      - |
+        airflow db migrate
+        airflow users create --username admin --password admin --firstname Lab --lastname Student --role Admin --email admin@example.invalid || airflow users list | grep -w admin
+        airflow connections add click_test --conn-json "$$AIRFLOW_CONN_CLICK_TEST" || airflow connections get click_test
+        airflow connections add kafka_default --conn-json "$$AIRFLOW_CONN_KAFKA_DEFAULT" || airflow connections get kafka_default
+  airflow-webserver:
+    <<: *airflow
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    command: webserver
+    ports: ['8080:8080']
+  airflow-scheduler:
+    <<: *airflow
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    command: scheduler
+  airflow-triggerer:
+    <<: *airflow
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    command: triggerer
+volumes:
+  kafka-data:
+  ch-data:
+  pg-data:
+  airflow-logs:
