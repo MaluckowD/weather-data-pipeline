@@ -8,7 +8,6 @@ from airflow.decorators import task, task_group
 from airflow.exceptions import AirflowException
 from airflow.operators.python import get_current_context
 from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
-from airflow.providers.common.sql.sensors.sql import SqlSensor
 from weather_common import DEFAULT_ARGS
 from weather_schema import COLUMNS
 
@@ -42,18 +41,6 @@ with DAG(
     max_active_runs=1,
     tags=["clickhouse", "weather", "lab8"],
 ) as dag:
-    wait_for_raw_data = SqlSensor(
-        task_id='wait_for_raw_data', conn_id=CLICKHOUSE_CONN_ID,
-        sql=('{% if dag_run and "partition" in dag_run.conf and "offset" in dag_run.conf %}'
-             'SELECT count() FROM (SELECT 1 FROM staging.weather_raw '
-             "WHERE _topic = 'weather_stream' "
-             'AND _partition = {{ dag_run.conf["partition"] | int(-1) }} '
-             'AND _offset = {{ dag_run.conf["offset"] | int(-1) }} '
-             f'AND {CUTOFF} LIMIT 1)'
-             '{% else %}SELECT 1{% endif %}'),
-        mode='reschedule', poke_interval=5, timeout=120, soft_fail=True,
-    )
-
     @task_group(group_id='load_group')
     def load_group():
         @task(task_id='get_max_raw_inserted_at')
@@ -135,7 +122,6 @@ with DAG(
             return load(batch, False)
 
         batch = get_max_raw_inserted_at()
-        wait_for_raw_data >> batch
         return {'batch': batch, 'valid': load_valid_data(batch), 'errors': load_error_data(batch)}
 
     @task(task_id='check_results')

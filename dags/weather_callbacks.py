@@ -1,4 +1,5 @@
 import logging
+from airflow.operators.python import get_current_context
 
 
 def check_kafka_message(message):
@@ -6,8 +7,11 @@ def check_kafka_message(message):
     return {"partition": message.partition(), "offset": message.offset()}
 
 
-def process_consumed_message(message):
-    offset = message.offset()
-    if offset < 3 or offset % 100 == 0:
-        logging.info("Consumed partition=%s offset=%s; commit_cadence=end_of_operator",
-                     message.partition(), offset)
+def record_batch_offsets(messages):
+    task = get_current_context()['ti']
+    offsets = task.xcom_pull(task_ids=task.task_id, key='batch_offsets') or {}
+    for message in messages:
+        partition = str(message.partition())
+        offsets[partition] = max(offsets.get(partition, -1), message.offset())
+    task.xcom_push(key='batch_offsets', value=offsets)
+    logging.info('Kafka offsets for this batch: %s', offsets)
