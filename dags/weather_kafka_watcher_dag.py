@@ -30,8 +30,8 @@ with DAG(
         task_id='consume_microbatch', kafka_config_id='kafka_default',
         topics=['weather_stream'],
         apply_function='weather_callbacks.process_consumed_message',
-        commit_cadence='end_of_operator', max_messages=100,
-        max_batch_size=100, poll_timeout=10,
+        commit_cadence='end_of_operator', max_messages=10000,
+        max_batch_size=1000, poll_timeout=60,
     )
     trigger = TriggerDagRunOperator(
         task_id='trigger_incremental_etl_dag',

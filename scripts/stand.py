@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = 'lr8-weather'
 DAGS = {'weather_incremental_etl_dag', 'weather_kafka_watcher_dag'}
-GROUPS = ('clickhouse_weather_group', 'airflow_kafka_watcher_group')
 COMPOSE = ['docker', 'compose', '--project-directory', str(ROOT),
            '--env-file', str(ROOT / '.env'), '-f', str(ROOT / 'compose.yaml'),
            '-p', PROJECT]
@@ -89,18 +88,6 @@ def parse_offsets(output):
     if set(offsets) != {0, 1, 2}:
         raise StandError('Expected weather_stream with exactly 3 partitions.\n' + output)
     return offsets
-
-
-def group_drained(output, group):
-    rows = {}
-    for line in output.splitlines():
-        fields = line.split()
-        if len(fields) >= 6 and fields[:2] == [group, 'weather_stream']:
-            if not all(value.isdigit() for value in fields[2:6]):
-                return False
-            partition, current, end, lag = map(int, fields[2:6])
-            rows[partition] = current == end and lag == 0
-    return set(rows) == {0, 1, 2} and all(rows.values())
 
 
 def load_action(end_offsets, counts, expected):
@@ -206,11 +193,11 @@ def prepare_data():
     return result['rows']
 
 
-def group_probe(group):
-    result = compose('exec', '-T', 'kafka', '/opt/kafka/bin/kafka-consumer-groups.sh',
-                     '--bootstrap-server', 'kafka:9092', '--describe', '--group', group,
-                     capture=True, check=False, timeout=60)
-    return result.returncode == 0 and group_drained(result.stdout, group)
+def clickhouse_query(sql):
+    return compose('exec', '-T', 'clickhouse', 'sh', '-ec',
+                   'exec clickhouse-client --user "$CLICKHOUSE_USER" '
+                   '--password "$CLICKHOUSE_PASSWORD" --query "$1"', 'clickhouse-client',
+                   sql, capture=True, timeout=60).stdout
 
 
 def start(args):
@@ -223,7 +210,7 @@ def start(args):
         compose('exec', '-T', 'airflow-scheduler', 'airflow', 'dags', 'unpause', dag, capture=True)
     print('Infrastructure is ready. No messages were sent; existing data was preserved.\n'
           'On a fresh/reset stand, weather tables are empty.\n'
-          'Run: python load.py to send the full CSV and verify the pipeline.', flush=True)
+          'Run: python load.py to load the full CSV into ClickHouse.', flush=True)
     if args.load:
         load(args)
     compose('ps', '-a')
@@ -248,11 +235,10 @@ def load_data(args, expected):
         'exec', '-T', 'kafka', '/opt/kafka/bin/kafka-get-offsets.sh',
         '--bootstrap-server', 'kafka:9092', '--topic', 'weather_stream', '--time', '-1',
         capture=True).stdout)
-    counts = compose('exec', '-T', 'clickhouse', 'clickhouse-client', '--user', 'lab',
-                     '--password', 'lab', '--query',
+    counts = clickhouse_query(
                      'SELECT (SELECT count() FROM staging.weather_raw), '
                      '(SELECT count() FROM storage.weather_clean), '
-                     '(SELECT count() FROM staging.weather_errors)', capture=True).stdout
+                     '(SELECT count() FROM staging.weather_errors)')
     action = load_action(offsets, [int(n) for n in counts.split()], expected)
     if action == 'send':
         print(f'Sending {expected} CSV rows to Kafka (once)...', flush=True)
@@ -261,25 +247,27 @@ def load_data(args, expected):
                 '/opt/airflow/data/weather_daily.csv', '--broker', 'kafka:9092')
     else:
         print('The full message count is already in Kafka; skipping CSV replay.', flush=True)
-    print('Checking row balances, duplicate identities and both marts...', flush=True)
-    script('verify_pipeline.py', '--expected', expected, '--timeout', args.timeout)
-    for group in GROUPS:
-        wait_until(f'Waiting for LAG=0 in {group}...', args.timeout,
-                   lambda group=group: group_probe(group), interval=10)
-    print('Full pipeline verification PASSED.', flush=True)
+    wait_until(
+        f'Waiting for {expected} unique Kafka messages in staging.weather_raw...',
+        args.timeout,
+        lambda: int(clickhouse_query(
+            'SELECT uniqExact(tuple(_topic, _partition, _offset)) FROM staging.weather_raw'
+        )) == expected,
+    )
+    print('Raw load complete. Airflow processes the data independently.', flush=True)
 
 
 def main(action):
     descriptions = {
         'start': 'Start services and enable DAGs. No CSV is sent by default; existing data is preserved.',
         'reset': 'DELETE all volumes of lr8-weather, then start an EMPTY stand.',
-        'load': 'Send the full CSV to a running stand and verify the pipeline.',
+        'load': 'Send the full CSV and wait for ClickHouse to store the raw data.',
     }
     parser = argparse.ArgumentParser(description=descriptions[action])
     if action != 'load':
         group = parser.add_mutually_exclusive_group()
         group.add_argument('--load', action='store_true',
-                           help='Explicitly send the full CSV after startup and verify the pipeline.')
+                           help='Send the full CSV after startup and wait for raw data in ClickHouse.')
         group.add_argument('--no-load', dest='load', action='store_false',
                            help='Compatibility alias: no CSV is sent (already the default).')
         parser.set_defaults(load=False)

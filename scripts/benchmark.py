@@ -7,7 +7,9 @@ import time
 import uuid
 from collections import defaultdict
 
-BASE = ['docker', 'compose', 'exec', '-T', 'clickhouse', 'clickhouse-client', '--user', 'lab', '--password', 'lab']
+BASE = ['docker', 'compose', 'exec', '-T', 'clickhouse', 'sh', '-ec',
+        'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" "$@"',
+        'clickhouse-client']
 
 
 def ch(sql, query_id=None):
