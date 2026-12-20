@@ -12,7 +12,7 @@ x-airflow: &airflow
     AIRFLOW__WEBSERVER__SECRET_KEY: local-lab8-only
     AIRFLOW__CORE__DEFAULT_TIMEZONE: Europe/Moscow
     AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Europe/Moscow
-    AIRFLOW_CONN_CLICK_TEST: '{"conn_type":"clickhouse","host":"clickhouse","port":8123,"login":"lab","password":"lab","schema":"default"}'
+    AIRFLOW_CONN_CLICK_TEST: '{"conn_type":"clickhouse","host":"clickhouse","port":8123,"login":"admin","password":"admin","schema":"default"}'
     AIRFLOW_CONN_KAFKA_DEFAULT: '{"conn_type":"kafka","extra":{"bootstrap.servers":"kafka:9092","group.id":"airflow_kafka_watcher_group","security.protocol":"PLAINTEXT","auto.offset.reset":"earliest","enable.auto.commit":false}}'
     PYTHONPATH: /opt/airflow/dags
   volumes:
@@ -63,8 +63,8 @@ services:
   clickhouse:
     image: clickhouse/clickhouse-server:25.8
     environment:
-      CLICKHOUSE_USER: lab
-      CLICKHOUSE_PASSWORD: lab
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_PASSWORD: admin
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: '1'
     ports: ['8123:8123','9000:9000']
     volumes:
@@ -74,7 +74,7 @@ services:
       kafka-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ['CMD-SHELL','clickhouse-client --user lab --password lab --query "SELECT count() FROM staging.weather_batch_keys" >/dev/null 2>&1 && clickhouse-client --user lab --password lab --query "EXISTS TABLE staging.mv_weather_kafka" | grep -q 1']
+      test: ['CMD-SHELL','clickhouse-client --user admin --password admin --query "SELECT count() FROM staging.weather_batch_keys" >/dev/null 2>&1 && clickhouse-client --user admin --password admin --query "EXISTS TABLE staging.mv_weather_kafka" | grep -q 1']
       interval: 10s
       timeout: 5s
       retries: 20
