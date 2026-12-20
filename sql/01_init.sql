@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS staging.weather_errors (
     error_reason LowCardinality(String),
     etl_batch_id String,
     INDEX ix_error_reason error_reason TYPE set(64) GRANULARITY 1,
-    INDEX ix_error_raw_time raw_record_inserted_at TYPE minmax GRANULARITY 1
+    INDEX ix_error_raw_time raw_record_inserted_at TYPE minmax GRANULARITY 1,
+    INDEX ix_error_batch etl_batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMM(record_inserted_at)
 ORDER BY (error_reason, raw_record_inserted_at, _partition, _offset);
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS storage.weather_clean (
     INDEX ix_temperature temperature_2m_mean TYPE minmax GRANULARITY 1,
     INDEX ix_weather_code weather_code TYPE set(32) GRANULARITY 1,
     INDEX ix_raw_time raw_record_inserted_at TYPE minmax GRANULARITY 1,
+    INDEX ix_clean_batch etl_batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
     PROJECTION by_day (
         SELECT * ORDER BY (`date`, city)
     )
@@ -95,7 +97,7 @@ PARTITION BY toYear(`date`)
 ORDER BY (city, `date`)
 SETTINGS index_granularity = 512;
 
--- Манифест фиксирует набор идентификаторов Kafka для каждого запуска ETL.
+-- Манифест фиксирует набор идентификаторов Kafka для каждой пачки ETL.
 CREATE TABLE IF NOT EXISTS staging.weather_batch_keys (
     batch_id String,
     _topic LowCardinality(String), _partition UInt64, _offset UInt64,
@@ -105,7 +107,14 @@ CREATE TABLE IF NOT EXISTS staging.weather_batch_keys (
 ORDER BY (batch_id, _topic, _partition, _offset)
 TTL toDateTime(created_at) + INTERVAL 30 DAY DELETE;
 
--- Единый классификатор: безопасное преобразование, затем первая причина ошибки.
+CREATE TABLE IF NOT EXISTS staging.weather_etl_watermarks (
+    batch_id String,
+    lower_bound DateTime64(3, 'Europe/Moscow'),
+    upper_bound DateTime64(3, 'Europe/Moscow'),
+    completed UInt8
+) ENGINE = MergeTree
+ORDER BY (lower_bound, completed, batch_id);
+
 CREATE VIEW IF NOT EXISTS staging.weather_classified AS
 SELECT *, multiIf(
         _error IS NOT NULL, 'kafka_json_parse_error',

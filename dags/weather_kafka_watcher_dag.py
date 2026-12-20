@@ -24,6 +24,7 @@ with DAG(
         task_id='wait_for_kafka_stream', kafka_config_id='kafka_default',
         topics=['weather_stream'], apply_function='weather_callbacks.check_kafka_message',
         poll_timeout=2, poll_interval=2, deferrable=True,
+        xcom_push_key='kafka_signal',
         sla=None,
     )
     consume = ConsumeFromTopicOperator(
@@ -36,6 +37,10 @@ with DAG(
     trigger = TriggerDagRunOperator(
         task_id='trigger_incremental_etl_dag',
         trigger_dag_id='weather_incremental_etl_dag',
+        conf={
+            'partition': "{{ ti.xcom_pull(task_ids='wait_for_kafka_stream', key='kafka_signal')['partition'] }}",
+            'offset': "{{ ti.xcom_pull(task_ids='wait_for_kafka_stream', key='kafka_signal')['offset'] }}",
+        },
         wait_for_completion=True, deferrable=True, poke_interval=5,
     )
     wait_for_signal >> consume >> trigger
