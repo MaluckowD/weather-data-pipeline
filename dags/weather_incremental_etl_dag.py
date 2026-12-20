@@ -37,7 +37,7 @@ def literal_time(value):
 with DAG(
     dag_id='weather_incremental_etl_dag',
     start_date=pendulum.datetime(2025, 1, 1, tz='Europe/Moscow'),
-    schedule='*/2 * * * *', catchup=False, max_active_runs=1,
+    schedule=None, catchup=False, max_active_runs=1,
     default_args=DEFAULT_ARGS, tags=['lab8', 'weather', 'etl'],
 ) as dag:
     wait_raw = SqlSensor(
