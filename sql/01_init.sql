@@ -167,6 +167,15 @@ FROM (
 
 -- Границы включительные; манифест и Kafka identity защищают от потери строк на границе.
 CREATE VIEW IF NOT EXISTS staging.weather_valid_view AS
+WITH
+    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
+    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
+    q0 AS (
+        SELECT *
+        FROM staging.weather_classified
+        WHERE record_inserted_at >= inserted_start
+          AND record_inserted_at <= inserted_end
+    )
 SELECT
     toDateTime(concat(toString(assumeNotNull(v_date)), ' 00:00:00'), 'Asia/Kolkata') AS `date`,
     assumeNotNull(`city`) AS city,
@@ -184,18 +193,23 @@ SELECT
     toUInt8(assumeNotNull(v_weather_code)) AS `weather_code`,
     _message_timestamp, _topic, _partition, _offset,
     record_inserted_at AS raw_record_inserted_at
-FROM staging.weather_classified
-WHERE record_inserted_at >= {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
-  AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND error_reason = '';
+FROM q0
+WHERE error_reason = '';
 
 CREATE VIEW IF NOT EXISTS staging.weather_errors_view AS
+WITH
+    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
+    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
+    q0 AS (
+        SELECT *
+        FROM staging.weather_classified
+        WHERE record_inserted_at >= inserted_start
+          AND record_inserted_at <= inserted_end
+    )
 SELECT `date`, `city`, `temperature_2m_max`, `temperature_2m_min`, `temperature_2m_mean`, `apparent_temperature_max`, `precipitation_sum`, `precipitation_hours`, `relative_humidity_2m_mean`, `wind_speed_10m_max`, `wind_direction_10m_dominant`, `shortwave_radiation_sum`, `et0_fao_evapotranspiration`, `weather_code`, _message_timestamp, _topic, _partition, _offset,
     _error, _raw_message, record_inserted_at AS raw_record_inserted_at, error_reason
-FROM staging.weather_classified
-WHERE record_inserted_at >= {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
-  AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND error_reason != '';
+FROM q0
+WHERE error_reason != '';
 
 CREATE TABLE IF NOT EXISTS data_marts.weather_daily_mart (
     day Date, city LowCardinality(String),
@@ -210,7 +224,17 @@ CREATE TABLE IF NOT EXISTS data_marts.weather_daily_mart (
 PARTITION BY toYear(day) ORDER BY (day, city);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS data_marts.mv_weather_daily_mart
-TO data_marts.weather_daily_mart AS
+TO data_marts.weather_daily_mart (
+    day Date,
+    city LowCardinality(String),
+    events_cnt AggregateFunction(count),
+    precipitation_total AggregateFunction(sum, Float64),
+    temp_avg AggregateFunction(avg, Float64),
+    temp_min AggregateFunction(min, Float64),
+    temp_max AggregateFunction(max, Float64),
+    temp_p95 AggregateFunction(quantileTDigest(0.95), Float64),
+    humidity_avg AggregateFunction(avg, Float64)
+) AS
 SELECT toDate(`date`) AS day, city,
     countState() AS events_cnt,
     sumState(precipitation_sum) AS precipitation_total,
@@ -244,7 +268,17 @@ CREATE TABLE IF NOT EXISTS data_marts.weather_monthly_mart (
 PARTITION BY toYear(month) ORDER BY (month, city);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS data_marts.mv_weather_monthly_mart
-TO data_marts.weather_monthly_mart AS
+TO data_marts.weather_monthly_mart (
+    month Date,
+    city LowCardinality(String),
+    events_cnt AggregateFunction(count),
+    precipitation_total AggregateFunction(sum, Float64),
+    temp_avg AggregateFunction(avg, Float64),
+    temp_min AggregateFunction(min, Float64),
+    temp_max AggregateFunction(max, Float64),
+    temp_p95 AggregateFunction(quantileTDigest(0.95), Float64),
+    humidity_avg AggregateFunction(avg, Float64)
+) AS
 SELECT toStartOfMonth(toDate(`date`)) AS month, city,
     countState() AS events_cnt,
     sumState(precipitation_sum) AS precipitation_total,
@@ -292,7 +326,29 @@ CREATE TABLE IF NOT EXISTS staging.weather_queue (
     kafka_flush_interval_ms = 1000;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS staging.mv_weather_kafka
-TO staging.weather_raw AS
+TO staging.weather_raw (
+    `date` Nullable(String),
+    `city` Nullable(String),
+    `temperature_2m_max` Nullable(String),
+    `temperature_2m_min` Nullable(String),
+    `temperature_2m_mean` Nullable(String),
+    `apparent_temperature_max` Nullable(String),
+    `precipitation_sum` Nullable(String),
+    `precipitation_hours` Nullable(String),
+    `relative_humidity_2m_mean` Nullable(String),
+    `wind_speed_10m_max` Nullable(String),
+    `wind_direction_10m_dominant` Nullable(String),
+    `shortwave_radiation_sum` Nullable(String),
+    `et0_fao_evapotranspiration` Nullable(String),
+    `weather_code` Nullable(String),
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    record_inserted_at DateTime64(3, 'Europe/Moscow')
+) AS
 SELECT `date`, `city`, `temperature_2m_max`, `temperature_2m_min`, `temperature_2m_mean`, `apparent_temperature_max`, `precipitation_sum`, `precipitation_hours`, `relative_humidity_2m_mean`, `wind_speed_10m_max`, `wind_direction_10m_dominant`, `shortwave_radiation_sum`, `et0_fao_evapotranspiration`, `weather_code`,
     CAST(_timestamp_ms AS Nullable(DateTime64(3, 'Europe/Moscow'))) AS _message_timestamp,
     _topic, toUInt64(_partition) AS _partition, toUInt64(_offset) AS _offset,
