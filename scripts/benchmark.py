@@ -28,11 +28,12 @@ def main():
         parser.error('month must be first day; runs must be positive')
     end = date(month.year + (month.month == 12), month.month % 12 + 1, 1)
     start, end = month.isoformat(), end.isoformat()
-    fraw = f"v_date >= toDate('{start}') AND v_date < toDate('{end}')"
     fclean = f"`date` >= toDateTime('{start} 00:00:00','Asia/Kolkata') AND `date` < toDateTime('{end} 00:00:00','Asia/Kolkata')"
     select = 'city, count() AS n, sum(precipitation_sum) AS total_rain, avg(temperature_2m_mean) AS avg_temp'
-    raw = f'''SELECT city, count() AS n, sum(v_precipitation_sum) AS total_rain, avg(v_temperature_2m_mean) AS avg_temp
-        FROM staging.weather_classified WHERE error_reason = '' AND {fraw} GROUP BY city ORDER BY city'''
+    raw = f'''SELECT {select} FROM staging.weather_valid_view(
+        inserted_at_start = '1970-01-02 00:00:00.000',
+        inserted_at_end = '2299-12-31 00:00:00.000')
+        WHERE {fclean} GROUP BY city ORDER BY city'''
     clean = f'SELECT {select} FROM storage.weather_clean WHERE {fclean} GROUP BY city ORDER BY city'
     mart = f'''SELECT city, countMerge(events_cnt) AS n, sumMerge(precipitation_total) AS total_rain,
         avgMerge(temp_avg) AS avg_temp FROM data_marts.weather_monthly_mart WHERE month=toDate('{start}')

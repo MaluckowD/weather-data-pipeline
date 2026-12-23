@@ -1,5 +1,3 @@
--- ЛР8: India Weather & Air Quality; все 14 колонок weather_daily.csv.
--- Выполнять целиком на пустом стенде. IF NOT EXISTS допускает повторную инициализацию.
 CREATE DATABASE IF NOT EXISTS staging;
 CREATE DATABASE IF NOT EXISTS storage;
 CREATE DATABASE IF NOT EXISTS data_marts;
@@ -97,16 +95,6 @@ PARTITION BY toYear(`date`)
 ORDER BY (city, `date`)
 SETTINGS index_granularity = 512;
 
--- Манифест фиксирует набор идентификаторов Kafka для каждой пачки ETL.
-CREATE TABLE IF NOT EXISTS staging.weather_batch_keys (
-    batch_id String,
-    _topic LowCardinality(String), _partition UInt64, _offset UInt64,
-    raw_record_inserted_at DateTime64(3, 'Europe/Moscow'),
-    created_at DateTime64(3, 'Europe/Moscow') DEFAULT now64(3, 'Europe/Moscow')
-) ENGINE = MergeTree
-ORDER BY (batch_id, _topic, _partition, _offset)
-TTL toDateTime(created_at) + INTERVAL 30 DAY DELETE;
-
 CREATE TABLE IF NOT EXISTS staging.weather_etl_watermarks (
     batch_id String,
     lower_bound DateTime64(3, 'Europe/Moscow'),
@@ -115,8 +103,104 @@ CREATE TABLE IF NOT EXISTS staging.weather_etl_watermarks (
 ) ENGINE = MergeTree
 ORDER BY (lower_bound, completed, batch_id);
 
-CREATE VIEW IF NOT EXISTS staging.weather_classified AS
-SELECT *, multiIf(
+CREATE OR REPLACE VIEW staging.weather_valid_view AS
+WITH
+    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
+    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
+    q0 AS (
+        SELECT *,
+            toDateOrNull(`date`) AS v_date,
+            toFloat64OrNull(`temperature_2m_max`) AS v_temperature_2m_max,
+            toFloat64OrNull(`temperature_2m_min`) AS v_temperature_2m_min,
+            toFloat64OrNull(`temperature_2m_mean`) AS v_temperature_2m_mean,
+            toFloat64OrNull(`apparent_temperature_max`) AS v_apparent_temperature_max,
+            toFloat64OrNull(`precipitation_sum`) AS v_precipitation_sum,
+            toFloat64OrNull(`precipitation_hours`) AS v_precipitation_hours,
+            toFloat64OrNull(`relative_humidity_2m_mean`) AS v_relative_humidity_2m_mean,
+            toFloat64OrNull(`wind_speed_10m_max`) AS v_wind_speed_10m_max,
+            toFloat64OrNull(`wind_direction_10m_dominant`) AS v_wind_direction_10m_dominant,
+            toFloat64OrNull(`shortwave_radiation_sum`) AS v_shortwave_radiation_sum,
+            toFloat64OrNull(`et0_fao_evapotranspiration`) AS v_et0_fao_evapotranspiration,
+            toFloat64OrNull(`weather_code`) AS v_weather_code
+        FROM staging.weather_raw
+        WHERE record_inserted_at >= inserted_start
+          AND record_inserted_at <= inserted_end
+    )
+SELECT
+    toDateTime(concat(toString(assumeNotNull(v_date)), ' 00:00:00'), 'Asia/Kolkata') AS `date`,
+    assumeNotNull(`city`) AS city,
+    assumeNotNull(v_temperature_2m_max) AS `temperature_2m_max`,
+    assumeNotNull(v_temperature_2m_min) AS `temperature_2m_min`,
+    assumeNotNull(v_temperature_2m_mean) AS `temperature_2m_mean`,
+    assumeNotNull(v_apparent_temperature_max) AS `apparent_temperature_max`,
+    assumeNotNull(v_precipitation_sum) AS `precipitation_sum`,
+    assumeNotNull(v_precipitation_hours) AS `precipitation_hours`,
+    assumeNotNull(v_relative_humidity_2m_mean) AS `relative_humidity_2m_mean`,
+    assumeNotNull(v_wind_speed_10m_max) AS `wind_speed_10m_max`,
+    assumeNotNull(v_wind_direction_10m_dominant) AS `wind_direction_10m_dominant`,
+    assumeNotNull(v_shortwave_radiation_sum) AS `shortwave_radiation_sum`,
+    assumeNotNull(v_et0_fao_evapotranspiration) AS `et0_fao_evapotranspiration`,
+    toUInt8(assumeNotNull(v_weather_code)) AS `weather_code`,
+    _message_timestamp, _topic, _partition, _offset,
+    record_inserted_at AS raw_record_inserted_at
+FROM q0
+WHERE _error IS NULL
+  AND NOT (
+      ifNull(v_date IS NULL OR NOT match(ifNull(q0.`date`, ''), '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') OR toString(v_date) != q0.`date` OR v_date < toDate('2020-01-01') OR v_date > today(), 0)
+      OR ifNull(q0.city IS NULL OR ifNull(q0.city, '') NOT IN ('Delhi', 'Mumbai', 'Kolkata', 'Chennai', 'Bengaluru', 'Hyderabad', 'Ahmedabad', 'Pune', 'Surat', 'Jaipur', 'Lucknow', 'Kanpur', 'Nagpur', 'Indore', 'Bhopal', 'Patna', 'Vadodara', 'Ludhiana', 'Agra', 'Nashik', 'Varanasi', 'Srinagar', 'Amritsar', 'Prayagraj', 'Ranchi', 'Coimbatore', 'Madurai', 'Visakhapatnam', 'Vijayawada', 'Kochi', 'Thiruvananthapuram', 'Guwahati', 'Bhubaneswar', 'Raipur', 'Chandigarh', 'Dehradun', 'Shimla', 'Jammu', 'Jodhpur', 'Gwalior', 'Mysuru', 'Mangaluru', 'Puducherry', 'Panaji', 'Shillong', 'Imphal', 'Agartala', 'Gangtok', 'Leh', 'Port Blair'), 0)
+      OR ifNull(v_temperature_2m_max IS NULL OR NOT isFinite(ifNull(v_temperature_2m_max, 0)), 0)
+      OR ifNull(v_temperature_2m_min IS NULL OR NOT isFinite(ifNull(v_temperature_2m_min, 0)), 0)
+      OR ifNull(v_temperature_2m_mean IS NULL OR NOT isFinite(ifNull(v_temperature_2m_mean, 0)), 0)
+      OR ifNull(v_apparent_temperature_max IS NULL OR NOT isFinite(ifNull(v_apparent_temperature_max, 0)), 0)
+      OR ifNull(v_precipitation_sum IS NULL OR NOT isFinite(ifNull(v_precipitation_sum, 0)), 0)
+      OR ifNull(v_precipitation_hours IS NULL OR NOT isFinite(ifNull(v_precipitation_hours, 0)), 0)
+      OR ifNull(v_relative_humidity_2m_mean IS NULL OR NOT isFinite(ifNull(v_relative_humidity_2m_mean, 0)), 0)
+      OR ifNull(v_wind_speed_10m_max IS NULL OR NOT isFinite(ifNull(v_wind_speed_10m_max, 0)), 0)
+      OR ifNull(v_wind_direction_10m_dominant IS NULL OR NOT isFinite(ifNull(v_wind_direction_10m_dominant, 0)), 0)
+      OR ifNull(v_shortwave_radiation_sum IS NULL OR NOT isFinite(ifNull(v_shortwave_radiation_sum, 0)), 0)
+      OR ifNull(v_et0_fao_evapotranspiration IS NULL OR NOT isFinite(ifNull(v_et0_fao_evapotranspiration, 0)), 0)
+      OR ifNull(v_weather_code IS NULL OR NOT isFinite(ifNull(v_weather_code, 0)), 0)
+      OR ifNull(v_temperature_2m_max NOT BETWEEN -90 AND 65, 0)
+      OR ifNull(v_temperature_2m_min NOT BETWEEN -90 AND 65, 0)
+      OR ifNull(v_temperature_2m_mean NOT BETWEEN -90 AND 65, 0)
+      OR ifNull(v_apparent_temperature_max NOT BETWEEN -90 AND 65, 0)
+      OR ifNull(v_temperature_2m_min > v_temperature_2m_mean OR v_temperature_2m_mean > v_temperature_2m_max, 0)
+      OR ifNull(v_precipitation_sum < 0, 0)
+      OR ifNull(v_precipitation_hours NOT BETWEEN 0 AND 24, 0)
+      OR ifNull(v_relative_humidity_2m_mean NOT BETWEEN 0 AND 100, 0)
+      OR ifNull(v_wind_speed_10m_max < 0, 0)
+      OR ifNull(v_wind_direction_10m_dominant NOT BETWEEN 0 AND 360, 0)
+      OR ifNull(v_shortwave_radiation_sum < 0, 0)
+      OR ifNull(v_et0_fao_evapotranspiration < 0, 0)
+      OR ifNull(v_weather_code NOT IN (0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99), 0)
+  );
+
+CREATE OR REPLACE VIEW staging.weather_errors_view AS
+WITH
+    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
+    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
+    q0 AS (
+        SELECT *,
+            toDateOrNull(`date`) AS v_date,
+            toFloat64OrNull(`temperature_2m_max`) AS v_temperature_2m_max,
+            toFloat64OrNull(`temperature_2m_min`) AS v_temperature_2m_min,
+            toFloat64OrNull(`temperature_2m_mean`) AS v_temperature_2m_mean,
+            toFloat64OrNull(`apparent_temperature_max`) AS v_apparent_temperature_max,
+            toFloat64OrNull(`precipitation_sum`) AS v_precipitation_sum,
+            toFloat64OrNull(`precipitation_hours`) AS v_precipitation_hours,
+            toFloat64OrNull(`relative_humidity_2m_mean`) AS v_relative_humidity_2m_mean,
+            toFloat64OrNull(`wind_speed_10m_max`) AS v_wind_speed_10m_max,
+            toFloat64OrNull(`wind_direction_10m_dominant`) AS v_wind_direction_10m_dominant,
+            toFloat64OrNull(`shortwave_radiation_sum`) AS v_shortwave_radiation_sum,
+            toFloat64OrNull(`et0_fao_evapotranspiration`) AS v_et0_fao_evapotranspiration,
+            toFloat64OrNull(`weather_code`) AS v_weather_code
+        FROM staging.weather_raw
+        WHERE record_inserted_at >= inserted_start
+          AND record_inserted_at <= inserted_end
+    )
+SELECT `date`, `city`, `temperature_2m_max`, `temperature_2m_min`, `temperature_2m_mean`, `apparent_temperature_max`, `precipitation_sum`, `precipitation_hours`, `relative_humidity_2m_mean`, `wind_speed_10m_max`, `wind_direction_10m_dominant`, `shortwave_radiation_sum`, `et0_fao_evapotranspiration`, `weather_code`, _message_timestamp, _topic, _partition, _offset,
+    _error, _raw_message, record_inserted_at AS raw_record_inserted_at,
+    multiIf(
         _error IS NOT NULL, 'kafka_json_parse_error',
         ifNull(v_date IS NULL OR NOT match(ifNull(`date`, ''), '^[0-9]{4}-[0-9]{2}-[0-9]{2}$') OR toString(v_date) != `date` OR v_date < toDate('2020-01-01') OR v_date > today(), 0), 'invalid_date',
         ifNull(city IS NULL OR ifNull(city, '') NOT IN ('Delhi', 'Mumbai', 'Kolkata', 'Chennai', 'Bengaluru', 'Hyderabad', 'Ahmedabad', 'Pune', 'Surat', 'Jaipur', 'Lucknow', 'Kanpur', 'Nagpur', 'Indore', 'Bhopal', 'Patna', 'Vadodara', 'Ludhiana', 'Agra', 'Nashik', 'Varanasi', 'Srinagar', 'Amritsar', 'Prayagraj', 'Ranchi', 'Coimbatore', 'Madurai', 'Visakhapatnam', 'Vijayawada', 'Kochi', 'Thiruvananthapuram', 'Guwahati', 'Bhubaneswar', 'Raipur', 'Chandigarh', 'Dehradun', 'Shimla', 'Jammu', 'Jodhpur', 'Gwalior', 'Mysuru', 'Mangaluru', 'Puducherry', 'Panaji', 'Shillong', 'Imphal', 'Agartala', 'Gangtok', 'Leh', 'Port Blair'), 0), 'invalid_city',
@@ -147,67 +231,6 @@ SELECT *, multiIf(
         ifNull(v_weather_code NOT IN (0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99), 0), 'invalid_weather_code',
         ''
     ) AS error_reason
-FROM (
-    SELECT *,
-    toDateOrNull(`date`) AS v_date,
-    toFloat64OrNull(`temperature_2m_max`) AS v_temperature_2m_max,
-    toFloat64OrNull(`temperature_2m_min`) AS v_temperature_2m_min,
-    toFloat64OrNull(`temperature_2m_mean`) AS v_temperature_2m_mean,
-    toFloat64OrNull(`apparent_temperature_max`) AS v_apparent_temperature_max,
-    toFloat64OrNull(`precipitation_sum`) AS v_precipitation_sum,
-    toFloat64OrNull(`precipitation_hours`) AS v_precipitation_hours,
-    toFloat64OrNull(`relative_humidity_2m_mean`) AS v_relative_humidity_2m_mean,
-    toFloat64OrNull(`wind_speed_10m_max`) AS v_wind_speed_10m_max,
-    toFloat64OrNull(`wind_direction_10m_dominant`) AS v_wind_direction_10m_dominant,
-    toFloat64OrNull(`shortwave_radiation_sum`) AS v_shortwave_radiation_sum,
-    toFloat64OrNull(`et0_fao_evapotranspiration`) AS v_et0_fao_evapotranspiration,
-    toFloat64OrNull(`weather_code`) AS v_weather_code
-    FROM staging.weather_raw
-);
-
--- Границы включительные; манифест и Kafka identity защищают от потери строк на границе.
-CREATE VIEW IF NOT EXISTS staging.weather_valid_view AS
-WITH
-    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
-    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
-    q0 AS (
-        SELECT *
-        FROM staging.weather_classified
-        WHERE record_inserted_at >= inserted_start
-          AND record_inserted_at <= inserted_end
-    )
-SELECT
-    toDateTime(concat(toString(assumeNotNull(v_date)), ' 00:00:00'), 'Asia/Kolkata') AS `date`,
-    assumeNotNull(`city`) AS city,
-    assumeNotNull(v_temperature_2m_max) AS `temperature_2m_max`,
-    assumeNotNull(v_temperature_2m_min) AS `temperature_2m_min`,
-    assumeNotNull(v_temperature_2m_mean) AS `temperature_2m_mean`,
-    assumeNotNull(v_apparent_temperature_max) AS `apparent_temperature_max`,
-    assumeNotNull(v_precipitation_sum) AS `precipitation_sum`,
-    assumeNotNull(v_precipitation_hours) AS `precipitation_hours`,
-    assumeNotNull(v_relative_humidity_2m_mean) AS `relative_humidity_2m_mean`,
-    assumeNotNull(v_wind_speed_10m_max) AS `wind_speed_10m_max`,
-    assumeNotNull(v_wind_direction_10m_dominant) AS `wind_direction_10m_dominant`,
-    assumeNotNull(v_shortwave_radiation_sum) AS `shortwave_radiation_sum`,
-    assumeNotNull(v_et0_fao_evapotranspiration) AS `et0_fao_evapotranspiration`,
-    toUInt8(assumeNotNull(v_weather_code)) AS `weather_code`,
-    _message_timestamp, _topic, _partition, _offset,
-    record_inserted_at AS raw_record_inserted_at
-FROM q0
-WHERE error_reason = '';
-
-CREATE VIEW IF NOT EXISTS staging.weather_errors_view AS
-WITH
-    {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
-    {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
-    q0 AS (
-        SELECT *
-        FROM staging.weather_classified
-        WHERE record_inserted_at >= inserted_start
-          AND record_inserted_at <= inserted_end
-    )
-SELECT `date`, `city`, `temperature_2m_max`, `temperature_2m_min`, `temperature_2m_mean`, `apparent_temperature_max`, `precipitation_sum`, `precipitation_hours`, `relative_humidity_2m_mean`, `wind_speed_10m_max`, `wind_direction_10m_dominant`, `shortwave_radiation_sum`, `et0_fao_evapotranspiration`, `weather_code`, _message_timestamp, _topic, _partition, _offset,
-    _error, _raw_message, record_inserted_at AS raw_record_inserted_at, error_reason
 FROM q0
 WHERE error_reason != '';
 

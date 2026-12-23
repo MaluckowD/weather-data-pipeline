@@ -1,86 +1,91 @@
-# ЛР №8. Потоковый конвейер погодных данных
-
-Проект демонстрирует потоковую обработку погодных данных с использованием Apache Kafka, ClickHouse и Apache Airflow. CSV отправляется в Kafka, ClickHouse сохраняет исходные события и типизированные записи, а Airflow запускает инкрементальную обработку. Корректные данные попадают в аналитические витрины, ошибки в таблицу карантина.
+# ЛР № 8. Потоковая обработка погодных данных
 
 ## Датасет
 
-Используется [india-weather-air-quality](https://huggingface.co/datasets/AkshayKarthick/india-weather-air-quality), файл `weather_daily.csv`: ежедневные погодные наблюдения по городам Индии. Файл содержит 126 550 строк, 50 городов и 14 полей за период с 1 января 2020 года по 5 декабря 2026 года. При отсутствии CSV скрипт загрузки скачивает его в `data/weather_daily.csv`.
+[India Weather & Air Quality](https://huggingface.co/datasets/AkshayKarthick/india-weather-air-quality) содержит ежедневные наблюдения за погодой в 50 городах Индии. В файле `weather_daily.csv` — 126 550 строк и 14 полей за период с 1 января 2020 года по 5 декабря 2026 года. Если файла нет в `data/`, скрипт `load.py` скачает его автоматически.
 
-## Структура проекта
+## Копирование на виртуальную машину
 
-- `compose.yaml`, `Dockerfile` — сервисы стенда и образ Airflow.
-- `start.py` — запуск сервисов и создание пустых таблиц.
-- `reset.py` — очистка Docker-данных проекта и запуск пустого стенда.
-- `load.py` — отправка CSV и автоматическая проверка обработки.
-- `data/` — файл датасета CSV.
-- `scripts/download_data.py`, `profile_data.py` — загрузка и профилирование датасета.
-- `scripts/stream_generator.py` — отправка CSV в Kafka с примерами некорректных сообщений.
-- `scripts/stand.py` — общая логика команд управления стендом.
-- `scripts/verify_pipeline.py` — проверка баланса записей и аналитических витрин.
-- `scripts/benchmark.py` — замеры запросов ClickHouse и планы `EXPLAIN`.
-- `dags/` — DAG наблюдения за Kafka и инкрементальной обработки.
-- `sql/01_init.sql` — базы, таблицы и представления ClickHouse.
-- `sql/02_checks.sql` — SQL-запросы для проверки результатов.
-- `images/` — иллюстрации для отчёта.
+На компьютере нужны Git и клиент OpenSSH. На Ubuntu VM нужны Python 3.11 или новее, Docker и Docker Compose. Пользователь VM должен иметь доступ к Docker.
 
-Kafka watcher читает до 100 сообщений за один запуск оператора и фиксирует offsets в конце запуска.
-
-## Копирование и запуск на Ubuntu VM
-
-Склонируйте репозиторий на свой компьютер:
-
-```bash
-git clone URL_РЕПОЗИТОРИЯ
-```
-
-Откройте PowerShell и подключитесь к Ubuntu VM:
+Откройте PowerShell в удобной папке и выполните команды в одном окне. Они скопируют проект в домашнюю папку на VM и откроют терминал Ubuntu.
 
 ```powershell
+git clone https://github.com/MaluckowD/weather-data-pipeline.git lr8_weather
 $VmUser = Read-Host "Имя пользователя Ubuntu"
 $VmIp = Read-Host "IP виртуальной машины"
-ssh "$VmUser@$VmIp"
+$Vm = "$VmUser@$VmIp"
+scp -r .\lr8_weather "${Vm}:~/"
+ssh $Vm
 ```
 
-После клонирования откройте второе окно PowerShell. Укажите путь к папке клонированного проекта и скопируйте её на VM:
+## Запуск и проверка
 
-```powershell
-$ProjectPath = Read-Host "Полный путь к папке проекта"
-scp -r "$ProjectPath" "${VmUser}@${VmIp}:~/lr8_weather"
-```
-
-В SSH-сеансе запустите чистый стенд и загрузите данные:
+В терминале Ubuntu запустите стенд. При первом запуске таблицы будут пустыми. Повторный запуск сохраняет данные.
 
 ```bash
 cd ~/lr8_weather
-python3 reset.py
+python3 start.py
+docker compose ps -a
+```
+
+Загрузите CSV и отдельно проверьте результат обработки.
+
+```bash
 python3 load.py
+python3 scripts/verify_pipeline.py --expected 126550 --timeout 1800
 ```
 
-`reset.py` удаляет данные только Compose-проекта `lr8-weather`. Чтобы сохранить текущее состояние, вместо сброса выполните `python3 start.py`, затем `python3 load.py`.
+`load.py` завершается после появления 126 550 уникальных сообщений в `staging.weather_raw`. Airflow обрабатывает их независимо. Вручную запускать DAG не требуется.
 
-## Подключение DBeaver и Airflow
+Для одной полной загрузки на пустом стенде ожидается `"passed": true`, 111 364 корректные строки, 15 186 ошибочных, `pending: 0` и `duplicate_targets: 0`.
 
-Cоздайте в DBeaver подключение ClickHouse:
+### Проверка Kafka и замеры ClickHouse
 
-- Хост: `192.168.56.101`
-- Порт: `8123`
-- База данных: `default`
-- Пользователь: `admin`
-- Пароль: `admin`
-
-Airflow откройте в браузере по адресу `http://192.168.56.101:8080`, логин `admin`, пароль `admin`. Если адрес VM отличается, подставьте его вместо `192.168.56.101`.
-
-## Проверка запуска
-
-В терминале Ubuntu проверьте состояние сервисов и наличие DAG:
+Проверьте обе группы потребителей. После завершения чтения у каждой группы во всех трёх партициях должно быть `LAG = 0`. Группа Airflow может дочитать сообщения позже, чем завершится проверка таблиц.
 
 ```bash
-cd ~/lr8_weather
-docker compose ps
+docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server kafka:9092 --describe \
+  --group clickhouse_weather_group --group airflow_kafka_watcher_group
 ```
 
-Для проверки обработки на свежем стенде выполните `python3 load.py` и дождитесь `passed: true` и `Full pipeline verification PASSED.` Для замеров ClickHouse:
+Для сравнения запросов к сырым данным, очищенной таблице и месячной витрине выполните пять повторений.
 
 ```bash
 python3 scripts/benchmark.py --runs 5
 ```
+
+### Повторный запуск с нуля
+
+**Команда удалит данные ClickHouse, сообщения и позиции чтения Kafka, метаданные и логи Airflow проекта `lr8-weather`.** Затем она заново поднимет стенд и загрузит CSV.
+
+```bash
+python3 reset.py --load
+python3 scripts/verify_pipeline.py --expected 126550 --timeout 1800
+```
+
+Для сброса без загрузки CSV выполните `python3 reset.py`.
+
+## Подключение с компьютера
+
+Вместо `VM_IP` укажите IP виртуальной машины, который использовали для SSH.
+
+| Сервис | Адрес | Пользователь | Пароль |
+|---|---|---|---|
+| Airflow в браузере | `http://VM_IP:8080` | `admin` | `admin` |
+| ClickHouse в DBeaver | Хост `VM_IP`, порт `8123`, база `default` | `admin` | `admin` |
+
+## Структура проекта
+
+- `compose.yaml`, `Dockerfile` — сервисы стенда и образ Airflow.
+- `scripts/stand.py`, `scripts/init_env.py` — логика команд запуска, сброса и загрузки, подготовка `.env`.
+- `scripts/download_data.py`, `scripts/profile_data.py` — скачивание CSV в `data/` и проверка структуры файла.
+- `scripts/stream_generator.py` — отправка данных в три партиции Kafka с добавлением бизнес-ошибок и повреждённого JSON.
+- `dags/weather_kafka_watcher_dag.py` — ожидание сообщений Kafka, проверка их поступления в ClickHouse и запуск ETL.
+- `dags/weather_incremental_etl_dag.py` — отбор новых строк по времени загрузки, разделение на корректные и ошибочные записи, проверка баланса.
+- `sql/01_init.sql` — создание баз, таблиц, представлений и витрин ClickHouse.
+- `sql/02_checks.sql` — запросы для проверки результатов в DBeaver.
+- `scripts/verify_pipeline.py` — проверка баланса строк, дубликатов, пропусков и обеих витрин.
+- `scripts/benchmark.py` — замеры запросов и планы выполнения `EXPLAIN`.
+- `images/` — иллюстрации для отчёта.

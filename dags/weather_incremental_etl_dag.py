@@ -8,11 +8,11 @@ from airflow.decorators import task, task_group
 from airflow.exceptions import AirflowException
 from airflow.operators.python import get_current_context
 from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
+from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
 from weather_common import DEFAULT_ARGS
 from weather_schema import COLUMNS
 
 CLICKHOUSE_CONN_ID = 'click_test'
-IDENTITY = '(_topic, _partition, _offset)'
 CUTOFF = "record_inserted_at <= now64(3, 'Europe/Moscow') - INTERVAL 3 SECOND"
 STATE = 'staging.weather_etl_watermarks'
 INITIAL_WATERMARK = '1970-01-02 00:00:00.000'
@@ -43,8 +43,22 @@ with DAG(
 ) as dag:
     @task_group(group_id='load_group')
     def load_group():
-        @task(task_id='get_max_raw_inserted_at')
-        def get_max_raw_inserted_at():
+        upper = SQLExecuteQueryOperator(
+            task_id='get_max_raw_inserted_at',
+            conn_id=CLICKHOUSE_CONN_ID,
+            sql=f'''SELECT toString(maxOrNull(record_inserted_at))
+                    FROM staging.weather_raw
+                    WHERE {CUTOFF}
+                      AND record_inserted_at > (
+                          SELECT coalesce(maxOrNullIf(upper_bound, completed = 1),
+                                          toDateTime64('{INITIAL_WATERMARK}', 3, 'Europe/Moscow'))
+                          FROM {STATE}
+                      )''',
+            do_xcom_push=True,
+        )
+
+        @task(task_id='prepare_batch')
+        def prepare_batch(upper_result):
             db = hook()
             batch_id = hashlib.sha256(get_current_context()['run_id'].encode()).hexdigest()
             previous, state_rows = db.get_first(f'''SELECT
@@ -61,31 +75,19 @@ with DAG(
             if pending:
                 batch_id, watermark = pending
             else:
-                watermark = db.get_first(f'''SELECT toString(maxOrNull(record_inserted_at))
-                    FROM staging.weather_raw
-                    WHERE record_inserted_at > {literal_time(previous)} AND {CUTOFF}''')[0]
+                watermark = upper_result[0][0]
                 if watermark is None:
                     return {'batch_id': batch_id, 'expected': 0}
                 db.run(f'''INSERT INTO {STATE} (batch_id, lower_bound, upper_bound, completed)
                     VALUES ('{batch_id}', {literal_time(previous)}, {literal_time(watermark)}, 0)''')
-            manifest = f"FROM staging.weather_batch_keys WHERE batch_id = '{batch_id}'"
-            if not db.get_first(f'SELECT 1 {manifest} LIMIT 1'):
-                db.run(f'''INSERT INTO staging.weather_batch_keys
-                    (batch_id, _topic, _partition, _offset, raw_record_inserted_at)
-                    SELECT '{batch_id}', _topic, _partition, _offset, min(record_inserted_at)
-                    FROM staging.weather_raw
-                    WHERE record_inserted_at > {literal_time(previous)}
-                      AND record_inserted_at <= {literal_time(watermark)}
-                    GROUP BY _topic, _partition, _offset''')
-            count, start, end = db.get_first(f'''SELECT count(),
-                toString(minOrNull(raw_record_inserted_at)), toString(maxOrNull(raw_record_inserted_at))
-                {manifest}''')
+            count, start = db.get_first(f'''SELECT count(), toString(minOrNull(record_inserted_at))
+                FROM staging.weather_raw
+                WHERE record_inserted_at > {literal_time(previous)}
+                  AND record_inserted_at <= {literal_time(watermark)}''')
             if not count:
                 raise AirflowException(f'No raw records found for reserved batch {batch_id}')
-            result = {'batch_id': batch_id, 'expected': int(count), 'start': start,
-                      'end': end, 'previous': previous, 'watermark': watermark}
-            logging.info('Frozen batch: %s', result)
-            return result
+            return {'batch_id': batch_id, 'expected': int(count), 'start': start,
+                    'end': watermark, 'previous': previous}
 
         def load(batch, valid):
             if not batch['expected']:
@@ -96,22 +98,28 @@ with DAG(
             view = 'staging.weather_valid_view' if valid else 'staging.weather_errors_view'
             cols = BASE_COLS + (', raw_record_inserted_at' if valid else ', _error, _raw_message, raw_record_inserted_at, error_reason')
             start, end = literal_time(batch['start']), literal_time(batch['end'])
+            source = f'{view}(inserted_at_start = {start}, inserted_at_end = {end})'
+            saved = f'''FROM {target} WHERE etl_batch_id = '{bid}'
+                        AND raw_record_inserted_at BETWEEN {start} AND {end}'''
+            count_sql = f'SELECT count() {saved}'
+            existing = int(db.get_first(count_sql)[0])
+            get_current_context()['ti'].xcom_push(key='already_saved', value=existing)
+            recovery = ''
+            if existing:
+                expected = int(db.get_first(f'SELECT count() FROM {source}')[0])
+                if existing == expected:
+                    return 0
+                if existing > expected:
+                    raise AirflowException(f'Too many rows in {target} for batch {bid}')
+                recovery = f'''LEFT ALL JOIN (
+                    SELECT _topic, _partition, _offset, 1 AS already_saved {saved}
+                ) AS saved_rows USING (_topic, _partition, _offset)
+                WHERE ifNull(already_saved, 0) = 0
+                SETTINGS join_algorithm = 'partial_merge' '''
             db.run(f'''INSERT INTO {target} ({cols}, etl_batch_id)
                 SELECT {cols}, '{bid}' AS etl_batch_id
-                FROM {view}(inserted_at_start = {start}, inserted_at_end = {end})
-                WHERE (_topic, _partition, _offset, raw_record_inserted_at) IN (
-                    SELECT _topic, _partition, _offset, raw_record_inserted_at
-                    FROM staging.weather_batch_keys WHERE batch_id = '{bid}'
-                ) AND {IDENTITY} NOT IN (
-                    SELECT _topic, _partition, _offset FROM {target}
-                    WHERE etl_batch_id = '{bid}' AND raw_record_inserted_at BETWEEN {start} AND {end}
-                )
-                ORDER BY raw_record_inserted_at
-                LIMIT 1 BY _topic, _partition, _offset''')
-            count = db.get_first(f"""SELECT count() FROM {target}
-                WHERE etl_batch_id = '{bid}' AND raw_record_inserted_at BETWEEN {start} AND {end}""")[0]
-            logging.info('Batch %s, %s: %s rows (including successful prior attempt)', bid, target, count)
-            return int(count)
+                FROM {source} AS incoming {recovery}''')
+            return int(db.get_first(count_sql)[0]) - existing
 
         @task(task_id='load_valid_data')
         def load_valid_data(batch):
@@ -121,29 +129,25 @@ with DAG(
         def load_error_data(batch):
             return load(batch, False)
 
-        batch = get_max_raw_inserted_at()
+        batch = prepare_batch(upper.output)
         return {'batch': batch, 'valid': load_valid_data(batch), 'errors': load_error_data(batch)}
 
     @task(task_id='check_results')
     def check_results(batch, inserted_rows, inserted_errors):
         summary = {'inserted_rows': inserted_rows, 'inserted_errors': inserted_errors,
                    'expected': batch['expected'], 'batch_id': batch['batch_id']}
-        if inserted_rows + inserted_errors != batch['expected']:
-            raise AirflowException(f'Row balance violated: {summary}')
         if not batch['expected']:
             return summary
+        ti = get_current_context()['ti']
+        saved_rows = ti.xcom_pull(task_ids='load_group.load_valid_data', key='already_saved')
+        saved_errors = ti.xcom_pull(task_ids='load_group.load_error_data', key='already_saved')
+        summary.update(total_rows=saved_rows + inserted_rows, total_errors=saved_errors + inserted_errors)
+        if summary['total_rows'] + summary['total_errors'] != batch['expected']:
+            raise AirflowException(f'Row balance violated: {summary}')
         db = hook()
         bid = batch['batch_id']
-        bounds = f"raw_record_inserted_at BETWEEN {literal_time(batch['start'])} AND {literal_time(batch['end'])}"
-        count, distinct_count = db.get_first(f'''SELECT count(), uniqExact({IDENTITY}) FROM (
-            SELECT _topic, _partition, _offset FROM storage.weather_clean WHERE etl_batch_id = '{bid}' AND {bounds}
-            UNION ALL
-            SELECT _topic, _partition, _offset FROM staging.weather_errors WHERE etl_batch_id = '{bid}' AND {bounds}
-        )''')
-        if count != distinct_count or distinct_count != batch['expected']:
-            raise AirflowException(f'Identity balance violated: {summary}')
         db.run(f'''INSERT INTO {STATE} (batch_id, lower_bound, upper_bound, completed)
-            VALUES ('{bid}', {literal_time(batch['previous'])}, {literal_time(batch['watermark'])}, 1)''')
+            VALUES ('{bid}', {literal_time(batch['previous'])}, {literal_time(batch['end'])}, 1)''')
         logging.info('Balance OK: %s', summary)
         return summary
 

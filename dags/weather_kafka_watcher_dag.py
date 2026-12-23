@@ -33,7 +33,8 @@ with DAG(
         topics=[TOPIC_NAME],
         apply_function_batch='weather_callbacks.record_batch_offsets',
         commit_cadence='end_of_operator', max_messages=10000,
-        max_batch_size=1000, poll_timeout=60,
+        # Даём Kafka время передать партиции от сенсора после истечения сессии (8 с).
+        max_batch_size=1000, poll_timeout=10,
     )
     wait_for_raw_data = SqlSensor(
         task_id='wait_for_raw_data',
