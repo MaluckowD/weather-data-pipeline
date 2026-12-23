@@ -9,6 +9,7 @@ from airflow.exceptions import AirflowException
 from airflow.operators.python import get_current_context
 from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+from airflow.providers.common.sql.sensors.sql import SqlSensor
 from weather_common import DEFAULT_ARGS
 from weather_schema import COLUMNS
 
@@ -41,6 +42,34 @@ with DAG(
     max_active_runs=1,
     tags=["clickhouse", "weather", "lab8"],
 ) as dag:
+    wait_for_raw_data = SqlSensor(
+        task_id='wait_for_raw_data',
+        conn_id=CLICKHOUSE_CONN_ID,
+        sql="""
+            {% set signal = dag_run.conf.get('signal') %}
+            {% if signal %}
+            {% set offsets = dag_run.conf.get('offsets', {}) %}
+            {% set signal_partition = signal['partition'] | string %}
+            {% set signal_offset = [signal['offset'], offsets.get(signal_partition, -1)] | max %}
+            SELECT uniqExact(tuple(_partition, _offset)) = {{
+                (offsets | length) + (0 if signal_partition in offsets else 1)
+            }}
+            FROM staging.weather_raw
+            WHERE _topic = 'weather_stream'
+              AND (_partition, _offset) IN (
+                  ({{ signal['partition'] | int }}, {{ signal_offset | int }})
+                  {% for partition, offset in offsets.items() if partition != signal_partition %}
+                  , ({{ partition | int }}, {{ offset | int }})
+                  {% endfor %}
+              )
+              AND record_inserted_at <= now64(3, 'Europe/Moscow') - INTERVAL 3 SECOND
+            {% else %}
+            SELECT 1
+            {% endif %}
+        """,
+        mode='reschedule', poke_interval=5, timeout=120, sla=None,
+    )
+
     @task_group(group_id='load_group')
     def load_group():
         upper = SQLExecuteQueryOperator(
@@ -129,6 +158,7 @@ with DAG(
         def load_error_data(batch):
             return load(batch, False)
 
+        wait_for_raw_data >> upper
         batch = prepare_batch(upper.output)
         return {'batch': batch, 'valid': load_valid_data(batch), 'errors': load_error_data(batch)}
 

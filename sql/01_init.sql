@@ -103,7 +103,28 @@ CREATE TABLE IF NOT EXISTS staging.weather_etl_watermarks (
 ) ENGINE = MergeTree
 ORDER BY (lower_bound, completed, batch_id);
 
-CREATE OR REPLACE VIEW staging.weather_valid_view AS
+CREATE OR REPLACE VIEW staging.weather_valid_view
+(
+    `date` DateTime('Asia/Kolkata'),
+    `city` LowCardinality(String),
+    `temperature_2m_max` Float64,
+    `temperature_2m_min` Float64,
+    `temperature_2m_mean` Float64,
+    `apparent_temperature_max` Float64,
+    `precipitation_sum` Float64,
+    `precipitation_hours` Float64,
+    `relative_humidity_2m_mean` Float64,
+    `wind_speed_10m_max` Float64,
+    `wind_direction_10m_dominant` Float64,
+    `shortwave_radiation_sum` Float64,
+    `et0_fao_evapotranspiration` Float64,
+    `weather_code` UInt8,
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow')
+) AS
 WITH
     {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
     {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
@@ -175,7 +196,31 @@ WHERE _error IS NULL
       OR ifNull(v_weather_code NOT IN (0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99), 0)
   );
 
-CREATE OR REPLACE VIEW staging.weather_errors_view AS
+CREATE OR REPLACE VIEW staging.weather_errors_view
+(
+    `date` Nullable(String),
+    `city` Nullable(String),
+    `temperature_2m_max` Nullable(String),
+    `temperature_2m_min` Nullable(String),
+    `temperature_2m_mean` Nullable(String),
+    `apparent_temperature_max` Nullable(String),
+    `precipitation_sum` Nullable(String),
+    `precipitation_hours` Nullable(String),
+    `relative_humidity_2m_mean` Nullable(String),
+    `wind_speed_10m_max` Nullable(String),
+    `wind_direction_10m_dominant` Nullable(String),
+    `shortwave_radiation_sum` Nullable(String),
+    `et0_fao_evapotranspiration` Nullable(String),
+    `weather_code` Nullable(String),
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow'),
+    error_reason LowCardinality(String)
+) AS
 WITH
     {inserted_at_start:DateTime64(3, 'Europe/Moscow')} AS inserted_start,
     {inserted_at_end:DateTime64(3, 'Europe/Moscow')} AS inserted_end,
@@ -268,7 +313,18 @@ SELECT toDate(`date`) AS day, city,
     avgState(relative_humidity_2m_mean) AS humidity_avg
 FROM storage.weather_clean GROUP BY day, city;
 
-CREATE VIEW IF NOT EXISTS data_marts.weather_daily_mart_view AS
+CREATE OR REPLACE VIEW data_marts.weather_daily_mart_view
+(
+    day Date,
+    city LowCardinality(String),
+    events_count UInt64,
+    total_precipitation Float64,
+    average_temperature Float64,
+    min_temperature Float64,
+    max_temperature Float64,
+    p95_temperature Float64,
+    average_humidity Float64
+) AS
 SELECT day, city, countMerge(events_cnt) AS events_count,
     sumMerge(precipitation_total) AS total_precipitation,
     avgMerge(temp_avg) AS average_temperature,
@@ -312,7 +368,18 @@ SELECT toStartOfMonth(toDate(`date`)) AS month, city,
     avgState(relative_humidity_2m_mean) AS humidity_avg
 FROM storage.weather_clean GROUP BY month, city;
 
-CREATE VIEW IF NOT EXISTS data_marts.weather_monthly_mart_view AS
+CREATE OR REPLACE VIEW data_marts.weather_monthly_mart_view
+(
+    month Date,
+    city LowCardinality(String),
+    events_count UInt64,
+    total_precipitation Float64,
+    average_temperature Float64,
+    min_temperature Float64,
+    max_temperature Float64,
+    p95_temperature Float64,
+    average_humidity Float64
+) AS
 SELECT month, city, countMerge(events_cnt) AS events_count,
     sumMerge(precipitation_total) AS total_precipitation,
     avgMerge(temp_avg) AS average_temperature,
