@@ -24,6 +24,7 @@ with DAG(
     wait_for_kafka_stream = AwaitMessageSensor(
         task_id='wait_for_kafka_stream', kafka_config_id=KAFKA_CONN_ID,
         topics=[TOPIC_NAME], apply_function='weather_callbacks.check_kafka_message',
+        commit_offset=False,
         poll_timeout=2, poll_interval=2,
         xcom_push_key='kafka_signal',
         sla=None,

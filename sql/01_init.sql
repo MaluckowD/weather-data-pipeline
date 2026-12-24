@@ -412,8 +412,8 @@ CREATE TABLE IF NOT EXISTS staging.weather_queue (
     kafka_format = 'JSONEachRow',
     kafka_handle_error_mode = 'stream',
     kafka_num_consumers = 1,
-    kafka_max_block_size = 8192,
-    kafka_flush_interval_ms = 1000;
+    kafka_max_block_size = 200000,
+    kafka_flush_interval_ms = 5000;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS staging.mv_weather_kafka
 TO staging.weather_raw (
