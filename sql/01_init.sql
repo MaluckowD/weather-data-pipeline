@@ -103,6 +103,17 @@ CREATE TABLE IF NOT EXISTS staging.weather_etl_watermarks (
 ) ENGINE = MergeTree
 ORDER BY (lower_bound, completed, batch_id);
 
+CREATE TABLE IF NOT EXISTS staging.weather_batch_keys (
+    batch_id FixedString(64),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow')
+) ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(raw_record_inserted_at)
+ORDER BY (batch_id, raw_record_inserted_at, _topic, _partition, _offset)
+TTL toDateTime(raw_record_inserted_at) + INTERVAL 30 DAY DELETE;
+
 CREATE OR REPLACE VIEW staging.weather_valid_view
 (
     `date` DateTime('Asia/Kolkata'),

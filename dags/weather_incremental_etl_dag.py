@@ -16,6 +16,7 @@ from weather_schema import COLUMNS
 CLICKHOUSE_CONN_ID = 'click_test'
 CUTOFF = "record_inserted_at <= now64(3, 'Europe/Moscow') - INTERVAL 3 SECOND"
 STATE = 'staging.weather_etl_watermarks'
+KEYS = 'staging.weather_batch_keys'
 INITIAL_WATERMARK = '1970-01-02 00:00:00.000'
 BASE_COLS = ', '.join(f'`{c}`' for c in COLUMNS) + ', _message_timestamp, _topic, _partition, _offset'
 
@@ -109,13 +110,25 @@ with DAG(
                     return {'batch_id': batch_id, 'expected': 0}
                 db.run(f'''INSERT INTO {STATE} (batch_id, lower_bound, upper_bound, completed)
                     VALUES ('{batch_id}', {literal_time(previous)}, {literal_time(watermark)}, 0)''')
-            count, start = db.get_first(f'''SELECT count(), toString(minOrNull(record_inserted_at))
-                FROM staging.weather_raw
-                WHERE record_inserted_at > {literal_time(previous)}
-                  AND record_inserted_at <= {literal_time(watermark)}''')
+            lower, upper_time = literal_time(previous), literal_time(watermark)
+            raw = f'''FROM staging.weather_raw
+                WHERE record_inserted_at > {lower} AND record_inserted_at <= {upper_time}'''
+            count, start = db.get_first(f'SELECT count(), toString(minOrNull(record_inserted_at)) {raw}')
             if not count:
                 raise AirflowException(f'No raw records found for reserved batch {batch_id}')
-            return {'batch_id': batch_id, 'expected': int(count), 'start': start,
+            count_keys = f'''SELECT count() FROM {KEYS} FINAL
+                WHERE batch_id = '{batch_id}'
+                  AND raw_record_inserted_at BETWEEN {literal_time(start)} AND {upper_time}'''
+            expected = db.get_first(count_keys)[0] if pending else 0
+            if expected != count:
+                db.run(f'''INSERT INTO {KEYS}
+                    (batch_id, _topic, _partition, _offset, raw_record_inserted_at)
+                    SELECT '{batch_id}', _topic, _partition, _offset, record_inserted_at
+                    {raw}''')
+                expected = db.get_first(count_keys)[0]
+            if expected != count:
+                raise AirflowException(f'Batch {batch_id}: raw={count}, keys={expected}')
+            return {'batch_id': batch_id, 'expected': int(expected), 'start': start,
                     'end': watermark, 'previous': previous}
 
         def load(batch, valid):
