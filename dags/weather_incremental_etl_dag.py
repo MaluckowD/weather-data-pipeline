@@ -26,8 +26,18 @@ default_args = {
 }
 
 
-def hook():
-    return ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
+class WeatherDB:
+    def __init__(self):
+        self.hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
+        self.hook.log_sql = False
+
+    def get_first(self, sql):
+        logging.info('SQL перед выполнением в ClickHouse:\n%s', sql)
+        return self.hook.get_first(sql)
+
+    def run(self, sql):
+        logging.info('SQL перед выполнением в ClickHouse:\n%s', sql)
+        return self.hook.run(sql)
 
 
 def literal_time(value):
@@ -89,7 +99,7 @@ with DAG(
 
         @task(task_id='prepare_batch')
         def prepare_batch(upper_result):
-            db = hook()
+            db = WeatherDB()
             batch_id = hashlib.sha256(get_current_context()['run_id'].encode()).hexdigest()
             previous, state_rows = db.get_first(f'''SELECT
                 toString(maxOrNullIf(upper_bound, completed = 1)), count()
@@ -134,7 +144,7 @@ with DAG(
         def load(batch, valid):
             if not batch['expected']:
                 return 0
-            db = hook()
+            db = WeatherDB()
             bid = batch['batch_id']
             target = 'storage.weather_clean' if valid else 'staging.weather_errors'
             view = 'staging.weather_valid_view' if valid else 'staging.weather_errors_view'
@@ -187,7 +197,7 @@ with DAG(
         summary.update(total_rows=saved_rows + inserted_rows, total_errors=saved_errors + inserted_errors)
         if summary['total_rows'] + summary['total_errors'] != batch['expected']:
             raise AirflowException(f'Row balance violated: {summary}')
-        db = hook()
+        db = WeatherDB()
         bid = batch['batch_id']
         db.run(f'''INSERT INTO {STATE} (batch_id, lower_bound, upper_bound, completed)
             VALUES ('{bid}', {literal_time(batch['previous'])}, {literal_time(batch['end'])}, 1)''')
