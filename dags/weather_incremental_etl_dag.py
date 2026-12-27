@@ -13,10 +13,8 @@ from airflow.providers.common.sql.sensors.sql import SqlSensor
 from weather_common import DEFAULT_ARGS
 
 CLICKHOUSE_CONN_ID = 'click_test'
-CUTOFF = "record_inserted_at <= now64(3, 'Europe/Moscow') - INTERVAL 3 SECOND"
 STATE = 'staging.weather_etl_watermarks'
 KEYS = 'staging.weather_batch_keys'
-INITIAL_WATERMARK = '1970-01-02 00:00:00.000'
 
 default_args = {
     **DEFAULT_ARGS,
@@ -39,12 +37,7 @@ def raw_ready_sql(conf):
     if not offsets:
         return 'SELECT 1'
 
-    pairs = ', '.join(f'({p}, {offset})' for p, offset in offsets.items())
-    return f'''SELECT uniqExact(tuple(_partition, _offset)) = {len(offsets)}
-               FROM staging.weather_raw
-               WHERE _topic = 'weather_stream'
-                 AND (_partition, _offset) IN ({pairs})
-                 AND {CUTOFF}'''
+    return f"SELECT ready FROM staging.weather_raw_ready(positions={list(offsets.items())})"
 
 
 def literal_time(value):
@@ -52,12 +45,22 @@ def literal_time(value):
     return "'" + dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3] + "'"
 
 
-def skip_saved_rows(saved):
-    return f'''LEFT ALL JOIN (
-                   SELECT _topic, _partition, _offset, 1 AS already_saved {saved}
-               ) AS saved_rows USING (_topic, _partition, _offset)
-               WHERE ifNull(already_saved, 0) = 0
-               SETTINGS join_algorithm = 'partial_merge' '''
+def load_data(batch, saved_view, load_view, target):
+    if not batch['expected']:
+        return 0
+    hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
+    hook.log_sql = False
+    params = (f"batch='{batch['batch_id']}', since={literal_time(batch['start'])}, "
+              f"until={literal_time(batch['end'])}")
+    count_sql = f"SELECT count() FROM {saved_view}({params})"
+    before = hook.get_first(log_sql(count_sql))[0]
+    get_current_context()['ti'].xcom_push(key='already_saved', value=before)
+    hook.run(log_sql(f'''INSERT INTO {target} (* EXCEPT(record_inserted_at))
+        SELECT * FROM {load_view}({params}, recover={int(before > 0)})
+        SETTINGS join_algorithm = 'partial_merge' '''))
+    after = hook.get_first(log_sql(count_sql))[0]
+    logging.info('В %s добавлено строк: %s', target, after - before)
+    return after - before
 
 
 with DAG(
@@ -84,14 +87,7 @@ with DAG(
         get_max_raw_inserted_at = SQLExecuteQueryOperator(
             task_id="get_max_raw_inserted_at",
             conn_id=CLICKHOUSE_CONN_ID,
-            sql=f'''WITH (
-                        SELECT coalesce(maxOrNullIf(upper_bound, completed = 1),
-                                        toDateTime64('{INITIAL_WATERMARK}', 3, 'Europe/Moscow'))
-                        FROM {STATE}
-                    ) AS previous
-                    SELECT toString(maxOrNull(record_inserted_at)), toString(previous)
-                    FROM staging.weather_raw
-                    WHERE record_inserted_at > previous AND {CUTOFF}''',
+            sql="SELECT watermark, previous_time FROM staging.weather_bounds",
             do_xcom_push=True,
         )
 
@@ -100,10 +96,9 @@ with DAG(
             hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
             hook.log_sql = False
             watermark, previous = upper_result[0]
-            pending = hook.get_first(log_sql(f'''SELECT batch_id, toString(upper_bound)
-                FROM {STATE}
-                WHERE lower_bound = {literal_time(previous)} AND completed = 0
-                ORDER BY upper_bound LIMIT 1'''))
+            pending = hook.get_first(log_sql(
+                f"SELECT * FROM staging.weather_pending_batch(previous={literal_time(previous)})"
+            ))
             if pending:
                 batch_id, watermark = pending
             else:
@@ -113,20 +108,17 @@ with DAG(
                 hook.run(log_sql(f'''INSERT INTO {STATE} (batch_id, lower_bound, upper_bound, completed)
                     VALUES ('{batch_id}', {literal_time(previous)}, {literal_time(watermark)}, 0)'''))
             lower, upper_time = literal_time(previous), literal_time(watermark)
-            raw = f'''FROM staging.weather_raw
-                WHERE record_inserted_at > {lower} AND record_inserted_at <= {upper_time}'''
-            count, start = hook.get_first(log_sql(f'SELECT count(), toString(minOrNull(record_inserted_at)) {raw}'))
+            bounds = f"previous={lower}, until={upper_time}"
+            count, start = hook.get_first(log_sql(f"SELECT * FROM staging.weather_batch_size({bounds})"))
             if not count:
                 raise AirflowException(f'No raw records found for reserved batch {batch_id}')
-            count_keys = f'''SELECT count() FROM {KEYS} FINAL
-                WHERE batch_id = '{batch_id}'
-                  AND raw_record_inserted_at BETWEEN {literal_time(start)} AND {upper_time}'''
+            count_keys = (f"SELECT records FROM staging.weather_key_count("
+                          f"batch='{batch_id}', since={literal_time(start)}, until={upper_time})")
             expected = hook.get_first(log_sql(count_keys))[0] if pending else 0
             if expected != count:
                 hook.run(log_sql(f'''INSERT INTO {KEYS}
                     (batch_id, _topic, _partition, _offset, raw_record_inserted_at)
-                    SELECT '{batch_id}', _topic, _partition, _offset, record_inserted_at
-                    {raw}'''))
+                    SELECT * FROM staging.weather_batch_source(batch='{batch_id}', {bounds})'''))
                 expected = hook.get_first(log_sql(count_keys))[0]
             if expected != count:
                 raise AirflowException(f'Batch {batch_id}: raw={count}, keys={expected}')
@@ -134,95 +126,16 @@ with DAG(
                     'end': watermark, 'previous': previous}
 
         @task(task_id="load_valid_data")
-        def load_valid_data(**kwargs) -> int:
-            ti = kwargs["ti"]
-            batch = ti.xcom_pull(task_ids="load_group.prepare_batch")
-            if not batch['expected']:
-                return 0
-
-            hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
-            hook.log_sql = False
-            start = literal_time(batch['start'])
-            end = literal_time(batch['end'])
-            batch_id = batch['batch_id']
-            saved = f'''FROM storage.weather_clean
-                        WHERE etl_batch_id = '{batch_id}'
-                          AND raw_record_inserted_at BETWEEN {start} AND {end}'''
-            rows_before = hook.get_first(log_sql(f'SELECT count() {saved}'))[0]
-            ti.xcom_push(key='already_saved', value=rows_before)
-
-            insert_sql = f'''
-                INSERT INTO storage.weather_clean
-                    (date, city, temperature_2m_max, temperature_2m_min, temperature_2m_mean,
-                       apparent_temperature_max, precipitation_sum, precipitation_hours,
-                       relative_humidity_2m_mean, wind_speed_10m_max, wind_direction_10m_dominant,
-                       shortwave_radiation_sum, et0_fao_evapotranspiration, weather_code,
-                       _message_timestamp, _topic, _partition, _offset, raw_record_inserted_at, etl_batch_id)
-                SELECT date, city, temperature_2m_max, temperature_2m_min, temperature_2m_mean,
-                       apparent_temperature_max, precipitation_sum, precipitation_hours,
-                       relative_humidity_2m_mean, wind_speed_10m_max, wind_direction_10m_dominant,
-                       shortwave_radiation_sum, et0_fao_evapotranspiration, weather_code,
-                       _message_timestamp, _topic, _partition, _offset, raw_record_inserted_at, '{batch_id}'
-                FROM staging.weather_valid_view(
-                    inserted_at_start = {start}, inserted_at_end = {end}
-                ) AS incoming
-                {skip_saved_rows(saved) if rows_before else ''}
-            '''
-            hook.run(log_sql(insert_sql))
-
-            rows_after = hook.get_first(log_sql(f'SELECT count() {saved}'))[0]
-            inserted_rows = rows_after - rows_before
-            logging.info("inserted_rows: %s", inserted_rows)
-            return inserted_rows
+        def load_valid_data(batch) -> int:
+            return load_data(batch, 'staging.weather_saved_valid', 'staging.weather_load_valid', 'storage.weather_clean')
 
         @task(task_id="load_error_data")
-        def load_error_data(**kwargs) -> int:
-            ti = kwargs["ti"]
-            batch = ti.xcom_pull(task_ids="load_group.prepare_batch")
-            if not batch['expected']:
-                return 0
-
-            hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
-            hook.log_sql = False
-            start = literal_time(batch['start'])
-            end = literal_time(batch['end'])
-            batch_id = batch['batch_id']
-            saved = f'''FROM staging.weather_errors
-                        WHERE etl_batch_id = '{batch_id}'
-                          AND raw_record_inserted_at BETWEEN {start} AND {end}'''
-            rows_before = hook.get_first(log_sql(f'SELECT count() {saved}'))[0]
-            ti.xcom_push(key='already_saved', value=rows_before)
-
-            insert_sql = f'''
-                INSERT INTO staging.weather_errors
-                    (date, city, temperature_2m_max, temperature_2m_min, temperature_2m_mean,
-                       apparent_temperature_max, precipitation_sum, precipitation_hours,
-                       relative_humidity_2m_mean, wind_speed_10m_max, wind_direction_10m_dominant,
-                       shortwave_radiation_sum, et0_fao_evapotranspiration, weather_code,
-                       _message_timestamp, _topic, _partition, _offset, _error, _raw_message, raw_record_inserted_at, error_reason, etl_batch_id)
-                SELECT date, city, temperature_2m_max, temperature_2m_min, temperature_2m_mean,
-                       apparent_temperature_max, precipitation_sum, precipitation_hours,
-                       relative_humidity_2m_mean, wind_speed_10m_max, wind_direction_10m_dominant,
-                       shortwave_radiation_sum, et0_fao_evapotranspiration, weather_code,
-                       _message_timestamp, _topic, _partition, _offset, _error, _raw_message, raw_record_inserted_at, error_reason, '{batch_id}'
-                FROM staging.weather_errors_view(
-                    inserted_at_start = {start}, inserted_at_end = {end}
-                ) AS incoming
-                {skip_saved_rows(saved) if rows_before else ''}
-            '''
-            hook.run(log_sql(insert_sql))
-
-            rows_after = hook.get_first(log_sql(f'SELECT count() {saved}'))[0]
-            inserted_errors = rows_after - rows_before
-            logging.info("inserted_errors: %s", inserted_errors)
-            return inserted_errors
+        def load_error_data(batch) -> int:
+            return load_data(batch, 'staging.weather_saved_errors', 'staging.weather_load_errors', 'staging.weather_errors')
 
         batch = prepare_batch(get_max_raw_inserted_at.output)
-        valid = load_valid_data()
-        errors = load_error_data()
-
-        batch >> valid
-        batch >> errors
+        valid = load_valid_data(batch)
+        errors = load_error_data(batch)
 
         return {'max_raw_inserted_at': get_max_raw_inserted_at, 'batch': batch, 'valid': valid, 'errors': errors}
 

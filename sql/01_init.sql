@@ -290,6 +290,146 @@ SELECT `date`, `city`, `temperature_2m_max`, `temperature_2m_min`, `temperature_
 FROM q0
 WHERE error_reason != '';
 
+CREATE OR REPLACE VIEW staging.weather_raw_ready
+(ready UInt8) AS
+SELECT uniqExact(tuple(_partition, _offset)) = length({positions:Array(Tuple(UInt64, UInt64))}) AS ready
+FROM staging.weather_raw
+WHERE _topic = 'weather_stream'
+  AND (_partition, _offset) IN {positions:Array(Tuple(UInt64, UInt64))};
+
+CREATE OR REPLACE VIEW staging.weather_bounds
+(watermark Nullable(String), previous_time String) AS
+WITH (
+    SELECT coalesce(maxOrNullIf(upper_bound, completed = 1),
+                    toDateTime64('1970-01-02 00:00:00.000', 3, 'Europe/Moscow'))
+    FROM staging.weather_etl_watermarks
+) AS previous
+SELECT toString(maxOrNull(record_inserted_at)) AS watermark, toString(previous) AS previous_time
+FROM staging.weather_raw
+WHERE record_inserted_at > previous;
+
+CREATE OR REPLACE VIEW staging.weather_pending_batch
+(batch_id String, end_time String) AS
+SELECT batch_id, toString(upper_bound) AS end_time
+FROM staging.weather_etl_watermarks
+WHERE lower_bound = {previous:DateTime64(3, 'Europe/Moscow')} AND completed = 0
+ORDER BY upper_bound
+LIMIT 1;
+
+CREATE OR REPLACE VIEW staging.weather_batch_source
+(
+    batch_id String,
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow')
+) AS
+SELECT {batch:String} AS batch_id, _topic, _partition, _offset, record_inserted_at AS raw_record_inserted_at
+FROM staging.weather_raw
+WHERE record_inserted_at > {previous:DateTime64(3, 'Europe/Moscow')}
+  AND record_inserted_at <= {until:DateTime64(3, 'Europe/Moscow')};
+
+CREATE OR REPLACE VIEW staging.weather_batch_size
+(records UInt64, first_time Nullable(String)) AS
+SELECT count() AS records, toString(minOrNull(record_inserted_at)) AS first_time
+FROM staging.weather_raw
+WHERE record_inserted_at > {previous:DateTime64(3, 'Europe/Moscow')}
+  AND record_inserted_at <= {until:DateTime64(3, 'Europe/Moscow')};
+
+CREATE OR REPLACE VIEW staging.weather_key_count
+(records UInt64) AS
+SELECT count() AS records
+FROM staging.weather_batch_keys FINAL
+WHERE batch_id = {batch:String}
+  AND raw_record_inserted_at BETWEEN {since:DateTime64(3, 'Europe/Moscow')} AND {until:DateTime64(3, 'Europe/Moscow')};
+
+CREATE OR REPLACE VIEW staging.weather_saved_valid
+(_topic LowCardinality(String), _partition UInt64, _offset UInt64, already_saved UInt8) AS
+SELECT _topic, _partition, _offset, 1 AS already_saved
+FROM storage.weather_clean
+WHERE etl_batch_id = {batch:String}
+  AND raw_record_inserted_at BETWEEN {since:DateTime64(3, 'Europe/Moscow')} AND {until:DateTime64(3, 'Europe/Moscow')};
+
+CREATE OR REPLACE VIEW staging.weather_load_valid
+(
+    `date` DateTime('Asia/Kolkata'),
+    `city` LowCardinality(String),
+    `temperature_2m_max` Float64,
+    `temperature_2m_min` Float64,
+    `temperature_2m_mean` Float64,
+    `apparent_temperature_max` Float64,
+    `precipitation_sum` Float64,
+    `precipitation_hours` Float64,
+    `relative_humidity_2m_mean` Float64,
+    `wind_speed_10m_max` Float64,
+    `wind_direction_10m_dominant` Float64,
+    `shortwave_radiation_sum` Float64,
+    `et0_fao_evapotranspiration` Float64,
+    `weather_code` UInt8,
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow'),
+    etl_batch_id String
+) AS
+SELECT incoming.*, {batch:String} AS etl_batch_id
+FROM staging.weather_valid_view(
+    inserted_at_start = {since:String}, inserted_at_end = {until:String}
+) AS incoming
+LEFT ALL JOIN (
+    SELECT * FROM staging.weather_saved_valid(
+        batch = {batch:String}, since = {since:String}, until = {until:String}
+    )
+    WHERE {recover:UInt8} = 1
+) AS saved USING (_topic, _partition, _offset)
+WHERE ifNull(saved.already_saved, 0) = 0;
+
+CREATE OR REPLACE VIEW staging.weather_saved_errors
+(_topic LowCardinality(String), _partition UInt64, _offset UInt64, already_saved UInt8) AS
+SELECT _topic, _partition, _offset, 1 AS already_saved
+FROM staging.weather_errors
+WHERE etl_batch_id = {batch:String}
+  AND raw_record_inserted_at BETWEEN {since:DateTime64(3, 'Europe/Moscow')} AND {until:DateTime64(3, 'Europe/Moscow')};
+
+CREATE OR REPLACE VIEW staging.weather_load_errors
+(
+    `date` Nullable(String),
+    `city` Nullable(String),
+    `temperature_2m_max` Nullable(String),
+    `temperature_2m_min` Nullable(String),
+    `temperature_2m_mean` Nullable(String),
+    `apparent_temperature_max` Nullable(String),
+    `precipitation_sum` Nullable(String),
+    `precipitation_hours` Nullable(String),
+    `relative_humidity_2m_mean` Nullable(String),
+    `wind_speed_10m_max` Nullable(String),
+    `wind_direction_10m_dominant` Nullable(String),
+    `shortwave_radiation_sum` Nullable(String),
+    `et0_fao_evapotranspiration` Nullable(String),
+    `weather_code` Nullable(String),
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow'),
+    error_reason LowCardinality(String),
+    etl_batch_id String
+) AS
+SELECT incoming.*, {batch:String} AS etl_batch_id
+FROM staging.weather_errors_view(
+    inserted_at_start = {since:String}, inserted_at_end = {until:String}
+) AS incoming
+LEFT ALL JOIN (
+    SELECT * FROM staging.weather_saved_errors(
+        batch = {batch:String}, since = {since:String}, until = {until:String}
+    )
+    WHERE {recover:UInt8} = 1
+) AS saved USING (_topic, _partition, _offset)
+WHERE ifNull(saved.already_saved, 0) = 0;
+
 CREATE TABLE IF NOT EXISTS data_marts.weather_daily_mart (
     day Date, city LowCardinality(String),
     events_cnt AggregateFunction(count),
