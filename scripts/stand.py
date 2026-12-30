@@ -25,13 +25,13 @@ class StandError(Exception):
     pass
 
 
-def run(args, *, capture=False, check=True, timeout=None):
+def run(args, *, capture=False, check=True, timeout=None, stdin=None):
     env = os.environ.copy()
     # Передаём имя Compose-проекта проверочному скрипту.
     env.update(COMPOSE_PROJECT_NAME=PROJECT, COMPOSE_FILE=str(ROOT / 'compose.yaml'))
     env.setdefault('VM_HOST_IP', detect_vm_ip())
     try:
-        result = subprocess.run(args, cwd=ROOT, env=env, text=True, encoding='utf-8',
+        result = subprocess.run(args, cwd=ROOT, env=env, stdin=stdin, text=True, encoding='utf-8',
                                 errors='replace', capture_output=capture, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise StandError(f'Command timed out: {args[0]}') from exc
@@ -242,9 +242,10 @@ def load_data(args, expected):
     action = load_action(offsets, [int(n) for n in counts.split()], expected)
     if action == 'send':
         print(f'Sending {expected} CSV rows to Kafka (once)...', flush=True)
-        compose('exec', '-T', 'airflow-scheduler', 'python',
-                '/opt/airflow/scripts/stream_generator.py', '--csv',
-                '/opt/airflow/data/weather_daily.csv', '--broker', 'kafka:9092')
+        with (ROOT / 'data' / 'weather_daily.csv').open('rb') as csv_file:
+            compose('exec', '-T', 'airflow-scheduler', 'python',
+                    '/opt/airflow/scripts/stream_generator.py', '--csv',
+                    '/dev/stdin', '--broker', 'kafka:9092', stdin=csv_file)
     else:
         print('The full message count is already in Kafka; skipping CSV replay.', flush=True)
     wait_until(
